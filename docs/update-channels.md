@@ -75,10 +75,13 @@ the check; `--no-update` disables it for one launch. Explicit
   date filter needs `python3`; without it, it falls back to the newest
   final).
 - **Docker image tags**:
-  - `:latest` is moved to every **final** release immediately by the
-    release workflow's `publish-release` job.
-  - `:stable` is moved to the newest soaked final by the **scheduled**
-    `promote-stable.yml` workflow (daily), *not* on release.
+  - `:latest` is moved to a **final** release by `publish-release` after
+    candidate verification and publication approval. Pushing a tag does
+    not move channels.
+  - `:stable` moves only if the newest soaked final has [explicit approval](../RELEASE.md#5-channels-and-upgrade-compatibility)
+    on `main`. The daily promotion workflow leaves the tag unchanged on hold
+    or version mismatch. This is a GHCR safeguard, not a block on GitHub
+    release selection by existing launchers and installers.
   - Pre-releases move neither tag.
 - **Compose fallback.** When `DECEPTICON_VERSION` is unset, the images in
   `docker-compose.yml` fall back to `:latest`.

@@ -27,9 +27,11 @@ class _FakeThreads:
     def __init__(self, threads: list[dict[str, Any]] | None) -> None:
         self._threads = threads or []
         self.created = 0
+        self.create_metadata: list[dict[str, Any]] = []
 
-    async def create(self) -> dict[str, Any]:
+    async def create(self, *, metadata: dict[str, Any]) -> dict[str, Any]:
         self.created += 1
+        self.create_metadata.append(metadata)
         return {"thread_id": "t-123"}
 
     async def search(
@@ -108,20 +110,28 @@ async def test_start_dispatches_background_run_with_scope() -> None:
         scan_mode="standard",
         engagement_name="eng-1",
         assistant="decepticon",
+        workspace_path="/workspace/eng-1",
     )
 
     assert (result.thread_id, result.run_id, result.status) == ("t-123", "r-456", "pending")
+    assert fake.threads.create_metadata == [
+        {
+            "engagement_name": "eng-1",
+            "workspace_path": "/workspace/eng-1",
+            "assistantId": "decepticon",
+        }
+    ]
     call = fake.runs.create_calls[0]
     assert call["assistant_id"] == "decepticon"
     assert call["config"]["configurable"]["engagement_name"] == "eng-1"
-    assert call["input"]["workspace_path"] == "/workspace"
-    assert call["config"]["configurable"]["workspace_path"] == "/workspace"
+    assert call["input"]["workspace_path"] == "/workspace/eng-1"
+    assert call["config"]["configurable"]["workspace_path"] == "/workspace/eng-1"
     scope = call["input"]["scan_scope"]
     assert scope["targets"] == ["https://example.com"]
     assert "Out of scope" in scope["instruction"]
 
 
-async def test_start_binds_explicit_workspace_path() -> None:
+async def test_start_binds_the_given_workspace_path() -> None:
     fake = _FakeClient()
     client = EngagementClient(_config(), client=fake)
 
@@ -156,7 +166,7 @@ async def test_start_rejects_workspace_bound_to_other_engagement() -> None:
     assert fake.runs.create_calls == []
 
 
-async def test_start_allows_default_workspace_for_any_engagement() -> None:
+async def test_start_allows_the_bound_stack_root_workspace() -> None:
     fake = _FakeClient()
     client = EngagementClient(_config(), client=fake)
 

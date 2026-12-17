@@ -4,13 +4,15 @@ use std::{collections::BTreeMap, sync::Arc};
 use decepticon_quantum_runtime::opscontrol::{self, OpsClient, OpsNotificationMiddleware};
 use decepticon_quantum_runtime::{
     AgentBuild,
-    agent::prompt,
+    agent::{intake, prompt},
     bash::admitted_bash_tools,
     browser::admitted_browser_tools,
     budget::{BudgetLimits, BudgetMiddleware, proxy::ProxyBudgetClient},
     build_agent, build_agent_with_kg, build_agent_with_ops, build_autohunt_agent,
     build_delegated_agent_with_kg,
+    engagement_backend::EngagementBackend,
     kg_context::KgContextMiddleware,
+    model_inventory::fetch_proxy_routes,
     model_override::ModelOverrideMiddleware,
     operator_api, planning,
     research::{
@@ -211,6 +213,10 @@ struct OpenShellGraphTools {
     verification: ToolRef,
     browser: Vec<ToolRef>,
     notification: MiddlewareRef,
+}
+
+fn development_state_backend() -> BackendRef {
+    Arc::new(EngagementBackend::development_state())
 }
 
 impl SpecialistEnvironment {
@@ -425,6 +431,22 @@ fn openshell_graph_tools() -> Result<Option<OpenShellGraphTools>, String> {
     }))
 }
 
+fn should_fetch_proxy_routes(route_mode: &str, healthcheck: bool) -> bool {
+    route_mode == "litellm" && !healthcheck
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::should_fetch_proxy_routes;
+
+    #[test]
+    fn litellm_mode_fetches_authenticated_routes() {
+        assert!(should_fetch_proxy_routes("litellm", false));
+        assert!(!should_fetch_proxy_routes("direct", false));
+        assert!(!should_fetch_proxy_routes("litellm", true));
+    }
+}
+
 fn main() {
     let step_limit =
         step_budget::configured_steps(std::env::var("DECEPTICON_RECURSION_LIMIT").ok().as_deref());
@@ -436,7 +458,27 @@ fn main() {
             step_budget::effective_recursion_limit(step_limit).to_string(),
         );
     }
-    quantum_agent_api::launch::main_with(|setup: &mut Setup| {
+    let inventory = if should_fetch_proxy_routes(
+        &std::env::var("DECEPTICON_QUANTUM_MODEL_ROUTE_MODE").unwrap_or_default(),
+        std::env::args().nth(1).as_deref() == Some("healthcheck"),
+    ) {
+        (|| {
+            let base_url = required("DECEPTICON_QUANTUM_MODEL_BASE_URL")?;
+            let key_file = required("DECEPTICON_QUANTUM_MODEL_KEY_FILE")?;
+            let key = std::fs::read_to_string(&key_file)
+                .map_err(|_| "Quantum model key file is unreadable".to_string())?;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| "LiteLLM inventory runtime is unavailable".to_string())?;
+            runtime
+                .block_on(fetch_proxy_routes(&base_url, &key))
+                .map(Some)
+        })()
+    } else {
+        Ok(None)
+    };
+    quantum_agent_api::launch::main_with(move |setup: &mut Setup| {
         let base_url = required("DECEPTICON_QUANTUM_MODEL_BASE_URL")?;
         let key_file = required("DECEPTICON_QUANTUM_MODEL_KEY_FILE")?;
         if std::fs::read_to_string(&key_file)
@@ -461,14 +503,27 @@ fn main() {
         {
             return Err("role profile aliases require DECEPTICON_QUANTUM_MODEL_ROUTE_MODE=litellm with a LiteLLM proxy endpoint and registered routes".into());
         }
-        let assignments =
-            Arc::new(RoleModelCatalog::builtin().resolve(&|key| std::env::var(key).ok())?);
+        let catalog = RoleModelCatalog::builtin();
+        let routes = inventory?;
+        let assignments = Arc::new(match routes.as_ref() {
+            Some(routes) => catalog.resolve_with_routes(&|key| std::env::var(key).ok(), routes)?,
+            None => catalog.resolve(&|key| std::env::var(key).ok())?,
+        });
         let budget = BudgetEnvironment::new(&base_url, &key_file)?;
         let template = OpenAiConfig::new(base_url, "unused-template-model").api_key_file(key_file);
         let (model, model_info, model_config, coordinator_assignment) =
             role_model(&assignments, &template, "decepticon")?;
         let prompt = system_prompt(&coordinator_assignment.primary)?;
         let language = std::env::var("DECEPTICON_LANGUAGE").unwrap_or_default();
+        let intake_model = model.clone();
+        let intake_model_info = model_info.clone();
+        setup.graph(intake::GRAPH_ID, move || {
+            intake::build_intake_agent(intake_model.clone(), intake_model_info.clone())
+        })?;
+        setup.describe(
+            intake::GRAPH_ID,
+            "Decepticon engagement intake without execution tools",
+        );
 
         #[cfg(unix)]
         let opscontrol = OpsClient::from_env()
@@ -497,7 +552,7 @@ fn main() {
             })
             .unwrap_or_else(|| {
                 (
-                    Arc::new(StateBackend),
+                    development_state_backend(),
                     None,
                     Vec::new(),
                     Vec::new(),
@@ -647,7 +702,205 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{KgToolKind, has_kg_slot, kg_prompt_notice, kg_tool_manifest, optional_kg};
+    use super::{
+        KgToolKind, development_state_backend, has_kg_slot, kg_prompt_notice, kg_tool_manifest,
+        optional_kg,
+    };
+    use quantum_agent_harness::backends::BackendCx;
+    use quantum_agent_harness::prelude::{BackendRef, StateBackend};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn development_state_files_are_scoped_to_each_work() {
+        let backend = development_state_backend();
+        let mut first = BackendCx::new(&json!({"workspace_path": "/workspace/run-a"}), None, None);
+        let written = backend
+            .write(&mut first, "/workspace/plan/note.txt", "first")
+            .await;
+        assert!(written.error.is_none());
+        assert_eq!(written.path.as_deref(), Some("/workspace/plan/note.txt"));
+        let first_key = first
+            .pending
+            .keys()
+            .find(|key| key.ends_with("/plan/note.txt"))
+            .expect("first work file key")
+            .clone();
+        assert!(first_key.starts_with("/workspace/.decepticon-dev-state/"));
+        assert!(!first.pending.contains_key("/workspace/plan/note.txt"));
+
+        let mut second = BackendCx::new(
+            &json!({"workspace_path": "/workspace/run-b", "files": first.pending}),
+            None,
+            None,
+        );
+        let other = backend
+            .read(&mut second, "/workspace/plan/note.txt", 0, 2000)
+            .await
+            .expect("second work read");
+        assert!(other.content.is_none());
+        assert!(other.error.is_some());
+        assert!(
+            backend
+                .write(&mut second, "/workspace/plan/note.txt", "second")
+                .await
+                .error
+                .is_none()
+        );
+        let second_key = second
+            .pending
+            .keys()
+            .find(|key| key.ends_with("/plan/note.txt"))
+            .expect("second work file key")
+            .clone();
+        assert!(second_key.starts_with("/workspace/.decepticon-dev-state/"));
+        assert_ne!(first_key, second_key);
+        let own = backend
+            .read(&mut second, "/workspace/plan/note.txt", 0, 2000)
+            .await
+            .expect("own read");
+        assert_eq!(own.content.as_deref(), Some("second"));
+        assert!(second.files.contains_key(&first_key));
+        assert!(second.files.contains_key(&second_key));
+        let mut resumed_first = BackendCx::new(
+            &json!({"workspace_path": "/workspace/run-a", "files": second.files}),
+            None,
+            None,
+        );
+        let original = backend
+            .read(&mut resumed_first, "/workspace/plan/note.txt", 0, 2000)
+            .await
+            .expect("resumed first read");
+        assert_eq!(original.content.as_deref(), Some("first"));
+        let listing = backend
+            .ls(&mut resumed_first, "/workspace/plan")
+            .await
+            .expect("first listing");
+        assert!(listing.error.is_none());
+        let entries = listing.entries.expect("first plan entries");
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.path == "/workspace/plan/note.txt")
+        );
+        assert!(entries.iter().all(|entry| {
+            entry.path.starts_with("/workspace/plan/") && !entry.path.contains("/workspace/run-b/")
+        }));
+    }
+
+    #[tokio::test]
+    async fn development_state_does_not_claim_legacy_unscoped_files() {
+        let backend = development_state_backend();
+        let raw: BackendRef = Arc::new(StateBackend);
+        let mut old = BackendCx::new(&json!({"workspace_path": "/workspace/run-a"}), None, None);
+        let written = raw
+            .write(&mut old, "/workspace/plan/old.txt", "legacy")
+            .await;
+        assert!(written.error.is_none());
+        assert!(old.pending.contains_key("/workspace/plan/old.txt"));
+        let mut cx = BackendCx::new(
+            &json!({"workspace_path": "/workspace/run-a", "files": old.pending}),
+            None,
+            None,
+        );
+        let read = backend
+            .read(&mut cx, "/workspace/plan/old.txt", 0, 2000)
+            .await
+            .expect("legacy read");
+        assert!(read.content.is_none());
+        assert!(read.error.is_some());
+    }
+
+    #[tokio::test]
+    async fn development_state_parent_work_cannot_read_nested_work() {
+        let backend = development_state_backend();
+        let mut child = BackendCx::new(&json!({"workspace_path": "/workspace/a/b"}), None, None);
+        assert!(
+            backend
+                .write(&mut child, "/workspace/plan/secret.txt", "child")
+                .await
+                .error
+                .is_none()
+        );
+        let mut parent = BackendCx::new(
+            &json!({"workspace_path": "/workspace/a", "files": child.pending}),
+            None,
+            None,
+        );
+        let read = backend
+            .read(&mut parent, "/workspace/b/plan/secret.txt", 0, 2000)
+            .await
+            .expect("parent read");
+        assert!(
+            read.content.is_none(),
+            "parent read a nested work's content"
+        );
+        assert!(read.error.is_some());
+        let child_key = child
+            .files
+            .keys()
+            .find(|key| key.ends_with("/plan/secret.txt"))
+            .expect("child storage key")
+            .clone();
+        let direct_probe = backend
+            .read(&mut parent, &child_key, 0, 2000)
+            .await
+            .expect("direct storage key probe");
+        assert!(direct_probe.content.is_none());
+        assert!(direct_probe.error.is_some());
+    }
+
+    #[tokio::test]
+    async fn development_state_shared_root_cannot_read_nested_work() {
+        let backend = development_state_backend();
+        let mut child = BackendCx::new(&json!({"workspace_path": "/workspace/a"}), None, None);
+        assert!(
+            backend
+                .write(&mut child, "/workspace/plan/secret.txt", "child")
+                .await
+                .error
+                .is_none()
+        );
+        let mut root = BackendCx::new(
+            &json!({"workspace_path": "/workspace", "files": child.pending}),
+            None,
+            None,
+        );
+        let read = backend
+            .read(&mut root, "/workspace/a/plan/secret.txt", 0, 2000)
+            .await
+            .expect("root read");
+        assert!(read.content.is_none(), "root read a nested work's content");
+        assert!(read.error.is_some());
+    }
+
+    #[tokio::test]
+    async fn development_state_rejects_missing_work_identity() {
+        let backend = development_state_backend();
+        let mut cx = BackendCx::new(&json!({}), None, None);
+        let written = backend
+            .write(&mut cx, "/workspace/plan/note.txt", "unbound")
+            .await;
+        assert!(
+            written
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("No engagement workspace")
+        );
+        assert!(cx.pending.is_empty());
+        let read = backend
+            .read(&mut cx, "/workspace/plan/note.txt", 0, 2000)
+            .await
+            .expect("unbound read");
+        assert!(read.content.is_none());
+        assert!(
+            read.error
+                .as_deref()
+                .unwrap()
+                .contains("No engagement workspace")
+        );
+    }
 
     #[test]
     fn only_standard_kg_roles_receive_the_slot() {

@@ -34,7 +34,6 @@ type Compose struct {
 // runtime is reachable so existing tests and dev workflows that don't
 // have Podman installed keep working unchanged.
 func New() *Compose {
-	home := config.DecepticonHome()
 	rt, err := runtime.Detect()
 	if err != nil {
 		// No runtime available right now — fall back to assuming
@@ -43,6 +42,13 @@ func New() *Compose {
 		// System Check surfaces it well before reaching here.
 		rt = runtime.Runtime{Name: "docker", Bin: "docker", ComposeArgs: []string{"compose"}}
 	}
+	return NewWithRuntime(rt)
+}
+
+// NewWithRuntime keeps the runtime selected by startup preflight for every
+// subsequent Compose operation, including the Quantum Rust service profile.
+func NewWithRuntime(rt runtime.Runtime) *Compose {
+	home := config.DecepticonHome()
 	return &Compose{
 		Home:        home,
 		ComposeFile: filepath.Join(home, "docker-compose.yml"),
@@ -114,6 +120,13 @@ func (c *Compose) baseArgs() []string {
 	// use by another project" conflict on the next ops_start.
 	args = append(args, "-p", infracontrol.ComposeProjectName())
 	args = append(args, "-f", c.ComposeFile, "--env-file", c.EnvFile)
+	// Documented user override ($DECEPTICON_HOME/docker-compose.override.yml).
+	// Explicit `-f` disables Compose auto-discovery, so list it here or
+	// it is silently ignored. It merges over the base file; launcher
+	// overlays below stay last so launcher scalar/map invariants keep precedence.
+	if override, ok := infracontrol.UserComposeOverrideFile(c.ComposeFile); ok {
+		args = append(args, "-f", override)
+	}
 	if c.OverlayFile != "" {
 		args = append(args, "-f", c.OverlayFile)
 	}
@@ -354,7 +367,7 @@ func (c *Compose) RunInteractive(profiles []string, service string, env map[stri
 // versions.
 func (c *Compose) CleanScratch() {
 	cmd := exec.Command(
-		c.Runtime.Bin,
+		c.Runtime.ContainerBin(),
 		"exec",
 		ContainerName("sandbox"),
 		"rm",
@@ -379,7 +392,7 @@ func (c *Compose) RemoveOrphanedCLI() {
 	if stack != "" {
 		prefix = "decepticon-" + stack
 	}
-	ps := exec.Command(c.Runtime.Bin, "ps", "-aq", "--filter", fmt.Sprintf("name=^%s-cli", prefix))
+	ps := exec.Command(c.Runtime.ContainerBin(), "ps", "-aq", "--filter", fmt.Sprintf("name=^%s-cli", prefix))
 	ps.Env = c.composeEnv()
 	out, err := ps.Output()
 	if err != nil || len(out) == 0 {
@@ -387,7 +400,7 @@ func (c *Compose) RemoveOrphanedCLI() {
 	}
 	ids := strings.Fields(strings.TrimSpace(string(out)))
 	for _, id := range ids {
-		rm := exec.Command(c.Runtime.Bin, "rm", "-f", id)
+		rm := exec.Command(c.Runtime.ContainerBin(), "rm", "-f", id)
 		rm.Env = c.composeEnv()
 		_ = rm.Run()
 	}

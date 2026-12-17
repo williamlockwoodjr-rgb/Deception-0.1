@@ -15,6 +15,7 @@ pub mod filesystem;
 pub mod hitl;
 pub mod injection_detector;
 pub mod kg_context;
+pub mod model_inventory;
 pub mod model_output;
 pub mod model_override;
 pub mod operator_api;
@@ -41,6 +42,8 @@ pub mod time_window;
 pub mod untrusted_output;
 pub mod verification;
 pub mod web;
+pub mod work_service;
+pub mod work_store;
 pub mod workflow;
 pub mod workspace;
 
